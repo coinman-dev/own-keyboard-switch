@@ -35,14 +35,21 @@
 #       tmp/linux-build-noble — корень Ubuntu 24.04 для сборки Linux-выпуска;
 #       tmp/linux-browser     — браузер для проверок ввода (fetch-linux-test-browser.py);
 #       tmp/appimage-runtime  — среда запуска AppImage для упаковки.
+#     Эти три каталога (около 2 ГБ) скрипт всегда показывает отдельно.
+#     По --force --tmp-all удаляется и они — tmp/ очищается полностью;
+#     вернуть их: sudo tools/build-linux-release.sh (сам скачает корень Ubuntu),
+#     tools/fetch-linux-test-browser.py, а среду AppImage — вручную
+#     (см. tools/build-linux-release.sh).
 #     Часть файлов создана проверками от root: их скрипт не удалит и скажет,
-#     что нужен sudo.
+#     что нужен sudo. Каталог, внутри которого что-то смонтировано (прерванная
+#     сборка оставила bind-mount всего репозитория), не удаляется никогда.
 #
 # Использование:
 #   tools/clean-artifacts.sh                     # ПРОБНЫЙ ПРОГОН — что уйдёт и сколько это
 #   tools/clean-artifacts.sh --force             # собственно удалить артефакты
 #   tools/clean-artifacts.sh --force --sources   # ...вместе с загруженными корпусами
 #   tools/clean-artifacts.sh --force --tmp       # ...и временные файлы в tmp/
+#   tools/clean-artifacts.sh --force --tmp-all   # ...и tmp/ целиком, с корнем Ubuntu
 #   tools/clean-artifacts.sh --archive [OUT]     # собрать лёгкий .tar.gz (ничего не удаляя)
 #                                                # по умолчанию — в ТЕКУЩИЙ каталог
 #   tools/clean-artifacts.sh --archive --with-git [OUT]   # ...вместе с историей .git
@@ -112,7 +119,9 @@ MODE="dry"          # dry | force | archive
 WITH_GIT=0
 WITH_SOURCES=0
 WITH_TMP=0
+TMP_ALL=0
 tmp_failed=()
+tmp_mounted=()
 OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -121,6 +130,7 @@ while [ $# -gt 0 ]; do
     --with-git)   WITH_GIT=1 ;;
     --sources)    WITH_SOURCES=1 ;;
     --tmp)        WITH_TMP=1 ;;
+    --tmp-all)    WITH_TMP=1; TMP_ALL=1 ;;
     -h|--help)    usage ;;
     -*)           echo "неизвестный ключ: $1" >&2; exit 2 ;;
     *)            OUT="$1" ;;   # позиционный → путь архива
@@ -129,7 +139,7 @@ while [ $# -gt 0 ]; do
 done
 
 if { [ "$WITH_SOURCES" -eq 1 ] || [ "$WITH_TMP" -eq 1 ]; } && [ "$MODE" != "force" ]; then
-  echo "--sources и --tmp работают только вместе с --force" >&2
+  echo "--sources, --tmp и --tmp-all работают только вместе с --force" >&2
   exit 2
 fi
 
@@ -230,31 +240,61 @@ for d in "${HEAVY_REGENERABLE[@]}"; do
   fi
 done
 
+# Смонтировано ли что-то в каталоге или под ним. Сборка Linux-выпуска
+# монтирует весь репозиторий в tmp/linux-build-noble/build; если её прервать
+# жёстко, mount остаётся, и rm -rf стёр бы рабочее дерево через него.
+has_mounts() {
+  local abs
+  abs="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  awk -v p="$abs" '$5 == p || index($5, p "/") == 1 { f = 1 } END { exit !f }' /proc/self/mountinfo
+}
+
 # Временные файлы: по умолчанию только показываем.
 if [ -d tmp ]; then
   tmp_kb=0
   tmp_list=()
+  kept_kb=0
+  kept_list=()
   for e in tmp/* tmp/.[!.]*; do
     [ -e "$e" ] || continue
     keep=0
-    for k in "${TMP_KEEP[@]}"; do [ "$e" = "tmp/$k" ] && keep=1; done
-    [ "$keep" -eq 1 ] && continue
+    if [ "$TMP_ALL" -eq 0 ]; then
+      for k in "${TMP_KEEP[@]}"; do [ "$e" = "tmp/$k" ] && keep=1; done
+    fi
+    if [ "$keep" -eq 1 ]; then
+      kept_list+=("$e")
+      kept_kb=$(( kept_kb + $(kb_of "$e") ))
+      continue
+    fi
     tmp_list+=("$e")
     tmp_kb=$(( tmp_kb + $(kb_of "$e") ))
   done
   if [ "${#tmp_list[@]}" -gt 0 ]; then
     if [ "$WITH_TMP" -eq 1 ]; then
       found=1
-      note "$(fmt_kb "$tmp_kb")" "tmp/ — ${#tmp_list[@]} шт. (по --tmp; остаются ${TMP_KEEP[*]})"
+      if [ "$TMP_ALL" -eq 1 ]; then
+        note "$(fmt_kb "$tmp_kb")" "tmp/ — ${#tmp_list[@]} шт. (по --tmp-all, целиком)"
+      else
+        note "$(fmt_kb "$tmp_kb")" "tmp/ — ${#tmp_list[@]} шт. (по --tmp)"
+      fi
       total_kb=$(( total_kb + tmp_kb ))
       if [ "$MODE" = "force" ]; then
-        for e in "${tmp_list[@]}"; do rm -rf -- "$e" 2>/dev/null || tmp_failed+=("$e"); done
+        for e in "${tmp_list[@]}"; do
+          if has_mounts "$e"; then tmp_mounted+=("$e"); continue; fi
+          rm -rf -- "$e" 2>/dev/null || tmp_failed+=("$e")
+        done
       fi
     else
       echo
       echo "Временные файлы (НЕ удаляются без --tmp, в архив не идут):"
-      note "$(fmt_kb "$tmp_kb")" "tmp/ — ${#tmp_list[@]} шт., кроме ${TMP_KEEP[*]}"
+      note "$(fmt_kb "$tmp_kb")" "tmp/ — ${#tmp_list[@]} шт."
     fi
+  fi
+  if [ "${#kept_list[@]}" -gt 0 ]; then
+    echo
+    echo "Остаются в tmp/ (нужны для сборки Linux-выпуска; удалить — --force --tmp-all):"
+    for e in "${kept_list[@]}"; do note "$(human "$e")" "$e/"; done
+    note "$(fmt_kb "$kept_kb")" "всего"
   fi
 fi
 
@@ -277,6 +317,12 @@ if [ "$MODE" = "force" ]; then
   echo "  вернуть сборку:    cargo build"
   echo "  сборка Windows:    tools/cross-windows.sh build --release -p okbswitch"
   [ "$WITH_SOURCES" -eq 1 ] && echo "  вернуть корпуса:   tools/fetch-lang-sources.sh"
+  if [ "${#tmp_mounted[@]}" -gt 0 ]; then
+    echo
+    echo "НЕ удалено — внутри смонтированы каталоги (прерванная сборка Linux?):"
+    for e in "${tmp_mounted[@]}"; do echo "  $e"; done
+    echo "  посмотреть: findmnt -R $ROOT/tmp ; отмонтировать: sudo umount -R <точка>"
+  fi
   if [ "${#tmp_failed[@]}" -gt 0 ]; then
     echo
     echo "Не удалось удалить из tmp/ (файлы от root, созданные проверками):"
@@ -286,6 +332,6 @@ if [ "$MODE" = "force" ]; then
 elif [ "$found" -ne 0 ]; then
   echo
   echo "Это был ПРОБНЫЙ ПРОГОН — ничего не удалено."
-  echo "  удалить:            tools/clean-artifacts.sh --force [--tmp] [--sources]"
+  echo "  удалить:            tools/clean-artifacts.sh --force [--tmp | --tmp-all] [--sources]"
   echo "  вместо этого архив: tools/clean-artifacts.sh --archive"
 fi
